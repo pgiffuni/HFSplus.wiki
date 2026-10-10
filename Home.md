@@ -1,87 +1,106 @@
-# HFS Plus Volume Format — Reference and Implementation Notes
 
-This page summarizes the most important information from Apple's **Technical Note TN1150, "HFS Plus Volume Format"**, for the implementation of HFS+ and HFSX support in HFSplus.
+# HFS Plus Volume Format — Summary
 
-**Primary reference:** Apple, [Technical Note TN1150: HFS Plus Volume Format](https://developer.apple.com/library/archive/technotes/tn/tn1150.html)
+Based on Apple's [Technical Note TN1150: HFS Plus Volume Format](https://developer.apple.com/library/archive/technotes/tn/tn1150.html).
 
-TN1150 is an on-disk format specification, not a filesystem API specification. It was specifically intended for developers implementing HFS+ support on other platforms and for disk-recovery utilities.
+## Overview
 
-For HFSplus, TN1150 should be used together with the current Apple HFS source tree:
+HFS Plus (HFS+) is a hierarchical filesystem introduced by Apple to overcome the limitations of the original Macintosh HFS filesystem. HFSX is a related format that supports case-sensitive name comparison.
 
-- `apple-oss-distributions/hfs`
-- HFSplus's Rust implementation and its `docs/source-map.md`
-- the existing HFSplus test corpus
-- independent validation with `fsck.hfsplus` where appropriate
+An HFS+ volume consists of a volume header, allocation structures, and several B-trees that store file and directory metadata. Files can occupy multiple non-contiguous extents, and each file can have both a data fork and a resource fork.
 
-The Apple source is particularly important for behavior that TN1150 describes only incompletely, especially attributes, journaling, hard links, timestamps, Unicode handling, and filesystem mutation.
+## Main On-Disk Structures
 
----
+| Structure | Purpose |
+|---|---|
+| Volume Header | Stores volume properties, allocation information, and locations of principal metadata files. |
+| Allocation File | Tracks allocated and free allocation blocks using a bitmap. |
+| Extents Overflow File | Maps additional extents when the initial extent descriptors are insufficient. |
+| Catalog File | Stores file and directory records, names, parent relationships, and fork descriptors. |
+| Attributes File | Stores extended attributes and related metadata. |
+| Startup File | Contains boot-related information where applicable. |
+| Journal | Records filesystem transactions on journaled volumes. |
 
-# 1. What HFS+ Is
+The primary volume header is located at byte offset 1024 from the beginning of the volume. An alternate volume header is located near the end of the volume and can help with recovery.
 
-HFS+ ("Mac OS Extended") was introduced with Mac OS 8.1 as an evolution of HFS.
+## Allocation and Forks
 
-The major format changes include:
+HFS+ allocates storage in allocation blocks. The Allocation File's bitmap identifies which blocks are in use.
 
-| Feature | HFS | HFS+ |
-|---|---|---|
-| Allocation block number | 16-bit | 32-bit |
-| Maximum filename | 31 characters | 255 Unicode characters |
-| Filename representation | MacRoman-oriented | Unicode |
-| Catalog node size | 512 bytes | typically 4 KiB or larger |
-| Maximum file size | 2 GiB | up to 2^63 bytes |
-| Metadata | fixed HFS structures | extended metadata/Attributes File |
-| Startup support | System Folder | dedicated startup file |
+Files and directories are represented by catalog records identified by catalog node IDs (CNIDs). File contents are stored in forks:
 
-HFS+ uses allocation blocks as its fundamental allocation unit. Allocation blocks are powers of two and are at least 512 bytes. The allocation-block number is a 32-bit value.
+- **Data fork:** The primary file contents.
+- **Resource fork:** An additional data stream historically used for resources and structured application data.
 
-The filesystem should therefore be thought of as a collection of interdependent on-disk structures rather than simply as a directory tree plus file data.
+A fork maps logical bytes to physical storage through extent descriptors. Initial extents are stored in the catalog record; additional extents may be recorded in the Extents Overflow B-tree.
 
----
+Implementations must handle fragmented files, valid allocation boundaries, and files whose extent mappings require overflow records.
 
-# 2. High-Level Volume Layout
+## B-Trees
 
-An HFS+ volume contains:
+HFS+ uses B-trees for efficient metadata lookup. The Catalog, Extents Overflow, and Attributes files use this structure.
 
-1. Volume header
-2. Allocation file
-3. Catalog file
-4. Extents Overflow File
-5. Attributes File
-6. Startup File
-7. User file forks
-8. Unused space
+A B-tree consists of a header node, index nodes, leaf nodes, and map nodes. Leaf records contain indexed information, while index nodes direct searches toward the appropriate leaves.
 
-The five special files are:
+Important implementation details include:
 
-- Allocation File
-- Extents Overflow File
-- Catalog File
-- Attributes File
-- Startup File
+- Correct parsing of node descriptors and record offsets.
+- Correct handling of big-endian on-disk fields.
+- Validation of node sizes, record boundaries, and tree links.
+- Correct key comparison and ordering.
+- Handling trees that span multiple extents.
 
-These special files are themselves represented by forks and their initial extents are described directly by the volume header.
+Malformed trees must be rejected safely rather than trusted to contain valid offsets or pointers.
 
-Conceptually:
+## Catalog and Names
 
-```text
-HFS+ volume
-│
-├── reserved area / boot blocks
-│
-├── Volume Header
-│
-├── special files
-│   ├── Allocation File
-│   ├── Extents Overflow File
-│   ├── Catalog File
-│   ├── Attributes File
-│   └── Startup File
-│
-├── user file data/resource forks
-│
-├── free space
-│
-├── Alternate Volume Header
-│
-└── reserved trailing area
+The Catalog B-tree represents the directory hierarchy. Each catalog key includes a parent directory CNID and a Unicode filename.
+
+Directory records identify directories, while file records describe files and their forks. Directory and file identities are based on CNIDs, not filenames alone.
+
+HFS+ uses a defined Unicode representation, normalization scheme, and comparison behavior. HFSX can use a case-sensitive comparison method. Implementations must follow the volume's format and comparison rules rather than relying solely on the host operating system's filename comparison.
+
+## Attributes and Resource Forks
+
+The Attributes B-tree stores extended attributes and related metadata associated with filesystem objects. Resource forks are separate forks represented in catalog records; they are not simply ordinary attributes.
+
+A userspace filesystem should distinguish the native on-disk representation from the POSIX-facing interface. For example, `com.apple.ResourceFork` is commonly exposed through an extended-attribute interface even though the underlying data resides in the resource fork.
+
+Finder information and compression metadata also require correct handling of their documented storage locations.
+
+## Hard Links
+
+HFS+ supports hard links through special catalog records and private metadata conventions. A filesystem implementation must resolve these records to the underlying object while preserving the correct inode identity and link count.
+
+Hard-link handling should be based on verified format behavior and reference implementations, not assumptions that every catalog file record represents an independent regular file.
+
+## Journaling
+
+Journaled HFS+ volumes use a journal to record filesystem transactions. The volume header indicates whether journaling is enabled, and the journal information block identifies the journal metadata.
+
+A writable implementation must account for journal state before modifying a volume. Journal replay and transaction handling must respect the on-disk format and ordering requirements. A volume with an active or inconsistent journal should not be treated as an ordinary clean, unjournaled volume.
+
+## Consistency and Safe Mounting
+
+A filesystem implementation should validate all on-disk offsets, sizes, extent descriptors, B-tree nodes, and allocation references before using them.
+
+Writable access must preserve consistency between catalog records, extent mappings, allocation metadata, attributes, and journal state. Tools that repair or modify filesystems should only be run against disposable image copies during testing.
+
+## Guidance for HFSplus for FUSE
+
+For the [HFSplus for FUSE project](https://github.com/pgiffuni/HFSplus), TN1150 provides the foundational format reference. Implementation decisions should also be checked against Apple's HFS source code and relevant tests.
+
+Recommended principles:
+
+- Keep format parsing and filesystem logic independent of the FUSE adapter.
+- Treat all disk structures as untrusted input.
+- Preserve resource forks, extended attributes, hard links, and Unicode naming semantics.
+- Handle fragmented forks and Extents Overflow records correctly.
+- Respect journal state before allowing writes.
+- Distinguish the original HFS+ format from later macOS extensions, including compression and other metadata conventions.
+
+## Primary References
+
+- [Apple TN1150 — HFS Plus Volume Format](https://developer.apple.com/library/archive/technotes/tn/tn1150.html)
+- [Apple HFS source code](https://github.com/apple-oss-distributions/hfs)
+- [HFSplus for FUSE](https://github.com/pgiffuni/HFSplus)
